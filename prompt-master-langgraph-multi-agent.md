@@ -28,8 +28,8 @@ Build it in the order given, verifying each phase before moving on. Do not skip 
 |---|---|
 | Language | Python 3.13, managed with `uv` |
 | Agent framework | LangGraph (`StateGraph`, `Send`, `interrupt`, `Command`, checkpointers, stores) |
-| LLM | Ollama local `qwen3.5:4b` (reasoning off) via `langchain-ollama`; **auto-pull:** check `GET /api/tags`, and if the model is missing call `POST /api/pull` and show progress. If Ollama is unreachable, print a clear "start Ollama" message — never crash. |
-| Provider switch | `.env` `LLM_PROVIDER=ollama` (default) or `openrouter` (`qwen/qwen4-35b-a3b` with `OPENROUTER_API_KEY`); one `llm.py` factory for both |
+| LLM | Ollama local `qwen3.5:4b` via `langchain-ollama`; **auto-pull:** check `GET /api/tags`, and if the model is missing call `POST /api/pull` and show progress. If Ollama is unreachable, print a clear "start Ollama" message — never crash. |
+| Provider switch | **All LLM settings live in ONE separate file, `llm_config.py`**: providers (ollama-local default, ollama-cloud, openrouter), models, temperature, thinking on/off. One `llm.py` factory reads it; the UI can change any setting at runtime. |
 | Web | FastAPI + a single chat HTML page (plain JS, streaming via NDJSON) |
 | Storage | SQLite: `data/checkpoints.db` (LangGraph `SqliteSaver`), `data/memory.db` (`SqliteStore`), `data/bookings.db` (app data) |
 | Tests | `pytest`, no model or internet needed (mock the LLM) |
@@ -61,11 +61,36 @@ A chat screen where a traveler asks the desk to plan a research trip. The graph:
 ## Phase 0 — Skeleton
 
 1. `uv init --python 3.13 --bare`; `uv add langgraph langchain langchain-ollama langchain-openai fastapi "uvicorn[standard]" httpx python-dotenv pytest`.
-2. `.env`: `LLM_PROVIDER=ollama`, `OLLAMA_MODEL=qwen3.5:4b`, `OPENROUTER_API_KEY=` (empty by default).
+2. `.env`: `OPENROUTER_API_KEY=` (empty by default), `OLLAMA_API_KEY=` (optional, for ollama-cloud).
    `.gitignore`: `.env`, `.venv/`, `__pycache__/`, `data/*.db`, `outbox/`.
-3. `llm.py`: one factory returning the chat model for the active provider; Ollama auto-pull logic
-   (`GET /api/tags`, `POST /api/pull` with progress) before the first call.
-4. Check: `uv run python -c "from llm import chat_model; print(chat_model().invoke('Say ok').content)"`.
+3. `llm_config.py` — **the one separate file that defines every LLM option** (a must-have feature;
+   no other file may hardcode a model id, temperature, or thinking flag):
+
+   ```python
+   # llm_config.py — the single file that defines every LLM option
+   PROVIDERS = {
+       "ollama-local": {
+           "models": {"qwen3.5:4b": {"temperature": 0.2, "thinking": False}},
+           "base_url": "http://localhost:11434",
+       },
+       "ollama-cloud": {
+           "models": {"qwen3:4b": {"temperature": 0.2, "thinking": False}},
+           "env_key": "OLLAMA_API_KEY",
+       },
+       "openrouter": {
+           "models": {"qwen/qwen4-35b-a3b": {"temperature": 0.2, "thinking": False}},
+           "env_key": "OPENROUTER_API_KEY",
+       },
+   }
+   DEFAULT = {"provider": "ollama-local", "model": "qwen3.5:4b", "temperature": 0.2, "thinking": False}
+   ```
+
+4. `llm.py`: one factory that reads `llm_config.py` and builds the chat model from the active settings —
+   provider, model, `temperature`, and **thinking on/off** (Qwen4: `reasoning={"effort": ...}` vs off;
+   Ollama: the reasoning flag / `/no_think`). Ollama auto-pull logic (`GET /api/tags`, `POST /api/pull`
+   with progress) before the first call. Active settings are stored in `data/settings.db` (or a JSON
+   file) so they survive restarts and can be changed at runtime.
+5. Check: `uv run python -c "from llm import chat_model; print(chat_model().invoke('Say ok').content)"`.
 
 ## Phase 1 — State and tools (concept 2: state rules)
 
@@ -112,9 +137,13 @@ A chat screen where a traveler asks the desk to plan a research trip. The graph:
 1. `app.py` (FastAPI): `POST /chat` streams NDJSON — one event per graph step, with
    `stream(..., subgraphs=True)` so each specialist's steps are visible (concept 10); the plan streams
    word by word; `POST /approve` and `POST /reject` resume the interrupted graph; `GET /history` lists
-   threads; `POST /new` starts a fresh thread.
+   threads; `POST /new` starts a fresh thread; `GET /settings` and `PUT /settings` read/change the LLM
+   settings (provider, model, temperature, thinking — all from `llm_config.py`; changes apply from the
+   next message).
 2. `web/chat.html`: chat screen with the Approve/Reject buttons, a step timeline showing which node is
-   running, and a "New chat" button. Plain JS only; never inject model text as HTML.
+   running, a "New chat" button, and an **LLM settings panel**: provider dropdown, model dropdown,
+   temperature slider, thinking on/off toggle (backed by `GET/PUT /settings`; shows pull progress when
+   a model is auto-pulling). Plain JS only; never inject model text as HTML.
 3. Check: full happy path in the browser — request → parallel agents → streamed plan → Approve →
    booking in `data/bookings.db` + email in `outbox/`. Then Reject → nothing booked.
 
@@ -135,7 +164,8 @@ A chat screen where a traveler asks the desk to plan a research trip. The graph:
    the hotel pick; the budget is not remembered.
 4. Restart the server while waiting for approval → the question survives.
 5. `uv run change_mind.py` → time travel re-plans from a save point.
-6. Switch `LLM_PROVIDER=openrouter` → the same flow works with Qwen4.
+6. In the UI settings panel: switch provider to openrouter, change temperature (e.g. 0.9), toggle
+   thinking off/on → the same flow works with Qwen4 and the new settings apply from the next message.
 
 ### Deliverables
 
@@ -166,6 +196,6 @@ A chat screen where a traveler asks the desk to plan a research trip. The graph:
 # Skills needed to build this app (checklist)
 
 1. **Python + LangGraph** — StateGraph, reducers, conditional edges, agent loops, Send, interrupt/Command, checkpointers, stores, subgraphs, streaming
-2. **LLM + tools** — Ollama local models (auto-pull), OpenRouter fallback, tool calling, one model factory
+2. **LLM + tools** — Ollama local models (auto-pull), OpenRouter, tool calling, one `llm_config.py` settings file (provider, model, temperature, thinking) with a runtime UI switch
 3. **FastAPI web app** — NDJSON streaming to a chat page, resume-interrupted-graph endpoints
 4. **SQLite + pytest** — three databases (checkpoints, memory, bookings), tests with a mocked LLM
