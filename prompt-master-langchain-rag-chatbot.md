@@ -39,7 +39,28 @@ order given, verifying each phase before moving on. Do not skip phases. Do not l
 ### Model providers (the user must be able to switch at runtime)
 
 Implement a `ModelProvider` abstraction with three implementations, selected per request from the UI
-(and default from `.env`):
+(and default from `.env`). **All provider/model/temperature/thinking settings live in ONE separate
+file, `llm_config.py`** — the single place to add a provider, list models, or change defaults; no
+other file may hardcode a model id, temperature, or thinking flag:
+
+```python
+# llm_config.py — the one file that defines every LLM option
+PROVIDERS = {
+    "openrouter": {
+        "models": {"qwen/qwen4-35b-a3b": {"temperature": 0.2, "thinking": False}},
+        "env_key": "OPENROUTER_API_KEY",
+    },
+    "ollama-cloud": {
+        "models": {"qwen3:4b": {"temperature": 0.2, "thinking": False}},
+        "env_key": "OLLAMA_API_KEY",
+    },
+    "ollama-local": {
+        "models": {"qwen3.5:4b": {"temperature": 0.2, "thinking": False}},
+        "base_url": "http://localhost:11434",
+    },
+}
+DEFAULT = {"provider": "openrouter", "model": "qwen/qwen4-35b-a3b", "temperature": 0.2, "thinking": False}
+```
 
 1. **openrouter** — chat model `qwen/qwen4-35b-a3b` via `langchain-openai` pointed at
    `https://openrouter.ai/api/v1` with `OPENROUTER_API_KEY`. Embeddings: `qwen/qwen3-embedding-8b`.
@@ -51,8 +72,13 @@ Implement a `ModelProvider` abstraction with three implementations, selected per
    is unreachable, return a clear error telling the user to start Ollama — never crash the backend.
 
 Requirements:
-- `GET /models` returns available providers, models, and which is active; `PUT /models` switches the active
-  provider+model (stored per user in the DB, so each user can pick their own).
+- `llm.py` reads `llm_config.py` and builds the chat model from the active settings: provider, model,
+  `temperature`, and **thinking on/off** (for models that support reasoning, e.g. Qwen4's
+  `reasoning={"effort": ...}` vs off; for Ollama, the `/no_think` / reasoning flag). Thinking state is
+  part of the saved settings, not hardcoded.
+- `GET /models` returns available providers, their models, and the current settings (provider, model,
+  temperature, thinking); `PUT /models` changes any of them (stored per user in the DB, so each user
+  can pick their own). Changing temperature or thinking must take effect on the very next message.
 - Switching providers must NOT require re-ingestion: keep one vector table per embedding model
   (table name includes the embedding model id, e.g. `chunks_qwen3_8b`, `chunks_nomic_embed`).
 - Every chat call goes through one `llm.py` factory so observability wraps all providers uniformly.
@@ -68,10 +94,13 @@ Requirements:
    `.gitignore`: `.env`, `.venv/`, `node_modules/`, `__pycache__/`, `data/*.pdf`, `.models/`.
 5. `docker-compose.yml`: service `db`, image `pgvector/pgvector:pg18`, user/password/database all `rag`,
    port `127.0.0.1:5440:5432`, named volume at `/var/lib/postgresql`. Run `docker compose up -d`.
-6. `backend/settings.py`: loads `.env`, holds every constant (model ids, `EMBEDDING_SIZE=4096`,
+6. `backend/settings.py`: loads `.env`, holds every constant (`EMBEDDING_SIZE=4096`,
    `CHUNK_SIZE=1200`, `CHUNK_OVERLAP=150`, `SEARCH_K=10`, `FINAL_K=4`, `ROLES={"guest":0,"researcher":1,"admin":2}`,
-   `DATABASE_URL`, table names).
-7. Check: `docker info` works, `uv run python -c "import langchain"` succeeds, `npm run dev` serves the Vite page.
+   `DATABASE_URL`, table names). Model ids, temperature and thinking defaults live ONLY in `llm_config.py`
+   (see "Model providers" above) — `settings.py` must not duplicate them.
+7. `backend/llm_config.py`: the single settings file for LLM options (providers, models, temperature,
+   thinking on/off, defaults) exactly as specified above.
+8. Check: `docker info` works, `uv run python -c "import langchain"` succeeds, `npm run dev` serves the Vite page.
 
 ## Phase 1 — Indexing pipeline (run once per document set)
 
@@ -177,7 +206,8 @@ Requirements:
   newline-delimited JSON: first `{"conversation_id", "sources", "provider", "model"}`, then one `{"token"}`
   per piece, finally `{"done", "usage": {prompt_tokens, completion_tokens, ttft_ms, total_ms, cost_usd}}`.
   Saves question+answer when the stream ends. Chat ids are real UUIDs.
-- `GET /models`, `PUT /models` — provider/model switching (Phase 0 abstraction).
+- `GET /models`, `PUT /models` — LLM settings switching: provider, model, temperature, thinking on/off
+  (all defined in `llm_config.py`; changes apply from the next message).
 - `GET /metrics/*` — observability (Phase 6).
 - CORS enabled for `http://localhost:5173` only.
 
@@ -187,8 +217,9 @@ Beautiful, modern, dark-mode-first UI (Tailwind; brand accent `#FFDB00` on near-
 1. **Login page** — clean card, demo-user hints.
 2. **Chat page** — conversation sidebar (new chat, list, delete), message list with markdown rendering,
    **streaming answer appearing token by token**, sources panel under each answer (paper title, page,
-   score; clicking shows the passage), model/provider switcher dropdown (shows pull progress for
-   `qwen3.5:4b` when auto-pulling), typing indicator, error toasts.
+   score; clicking shows the passage), **LLM settings panel**: provider dropdown, model dropdown,
+   temperature slider, thinking on/off toggle (all backed by `llm_config.py` via `GET/PUT /models`;
+   shows pull progress for `qwen3.5:4b` when auto-pulling), typing indicator, error toasts.
 3. **Observability page** — the dashboard from Phase 6.
 4. Rules: TanStack Query for all server state; never inject model text as HTML (use react-markdown's
    sanitizer); accessible (labels, focus states, WCAG AA contrast); responsive down to mobile.
@@ -208,7 +239,8 @@ printing hit@4 and MRR in one table. Run it and report the table.
 3. `uv run eval.py` → table printed.
 4. Start backend (`uv run uvicorn app:app --port 8000`) and frontend (`npm run dev`).
 5. Switch provider to ollama-local in the UI; confirm the model auto-pulls if missing and a question is
-   answered with $0 cost recorded.
+   answered with $0 cost recorded. Change temperature (e.g. 0.9) and toggle thinking off/on — both take
+   effect on the next message and are recorded per call.
 6. Switch back to openrouter; ask "What is MeMo?" → cited answer; ask "What did it score on NarrativeQA?"
    → knows "it" = MeMo; check the Observability page shows tokens, latency and cost for both providers.
 7. Sign in as emma (guest) → the MeMo question returns "could not find it".
@@ -228,7 +260,7 @@ printing hit@4 and MRR in one table. Run it and report the table.
 
 1. **Python + FastAPI** — async endpoints, streaming responses, uv, Docker Compose
 2. **LangChain + RAG** — chat models, embeddings, chunking, pgvector, hybrid retrieval + reranking, chat memory
-3. **LLM providers** — OpenRouter (OpenAI-compatible API) and Ollama (REST API, auto-pull, runtime switching)
+3. **LLM providers** — OpenRouter (OpenAI-compatible API) and Ollama (REST API, auto-pull); one `llm_config.py` settings file (provider, model, temperature, thinking) with a runtime UI switch
 4. **Security** — JWT auth, role-based access in SQL, input/output guardrails, prompt-injection defense
 5. **Observability** — token/latency/cost tracking per call and per conversation, metrics endpoint + dashboard
 6. **React + TypeScript** — Vite, Tailwind, streaming responses in the browser, charts
